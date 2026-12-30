@@ -238,7 +238,7 @@ for T in (UnadaptedFiniteDifferenceMethod, AdaptedFiniteDifferenceMethod)
         function (m::$T{P,Q})(f::TF, x::Real, step::Real) where {P,Q,TF}
             x = float(x)  # Assume that converting to float is desired, if it isn't already.
             fs = _eval_function(m, f, x, step)
-            return _compute_estimate(m, fs, x, step, m.coefs)
+            return _compute_estimate(m, fs, x, step, _evaluation_coefs(m, x))
         end
     end
 end
@@ -254,13 +254,9 @@ function _compute_estimate(
     fs::SVector{P,TF},
     x::T,
     step::Real,
-    coefs::SVector{P,Float64},
+    coefs::SVector{P,T},
 ) where {P,Q,TF,T<:AbstractFloat}
-    # If we substitute `T.(coefs)` in the expression below, then allocations occur. We
-    # therefore perform the broadcasting first. See
-    # https://github.com/JuliaLang/julia/issues/39151.
-    _coefs = T.(coefs)
-    return sum(fs .* _coefs) ./ T(step)^Q
+    return sum(fs .* coefs) ./ T(step)^Q
 end
 
 # Check the method and derivative orders for consistency.
@@ -273,14 +269,81 @@ function _check_p_q(p::Integer, q::Integer)
     ))
 end
 
-function _coefs(grid, p, q)
+function _exact_coefs(grid, p, q)
     # For high precision on the `\`, we use `Rational`, and to prevent overflows we use
-    # `BigInt`. At the end we go to `Float64` for fast floating point math, rather than
-    # rational math.
+    # `BigInt`. Convert the exact result directly to the requested floating-point type.
     C = [Rational{BigInt}(g)^i for i in 0:(p - 1), g in grid]
     x = zeros(Rational{BigInt}, p)
     x[q + 1] = factorial(big(q))
-    return SVector{p}(Float64.(C \ x))
+    return C \ x
+end
+_coefs(grid, p, q) = SVector{p}(Float64.(_exact_coefs(grid, p, q)))
+
+# BigFloat's precision keyword was introduced in Julia 1.1.
+@static if VERSION < v"1.1"
+    _bigfloat_atprecision(x, bits) = BigFloat(x, bits)
+else
+    _bigfloat_atprecision(x, bits) = BigFloat(x; precision=bits)
+end
+
+# Round only the final quotient, not either integer operand.
+function _weight_bigfloat(num::Int, den::Int)
+    bits = max(precision(BigFloat), 8sizeof(Int))
+    num_exact = _bigfloat_atprecision(num, bits)
+    # When the current precision represents Int exactly, division by an Int is sufficient.
+    return num_exact / (precision(BigFloat) >= 8sizeof(Int) ? den : _bigfloat_atprecision(den, bits))
+end
+function _weight_bigfloat(num::BigInt, den::BigInt)
+    bits = max(precision(BigFloat), ndigits(num; base=2), ndigits(den; base=2))
+    return _bigfloat_atprecision(num, bits) / _bigfloat_atprecision(den, bits)
+end
+
+# The derivative weights at each grid point are q! times the x^q coefficient
+# of its Lagrange basis polynomial. Accumulate only the high-degree coefficients
+# needed, using checked integers, and fall back to the existing rational solve on overflow.
+function _bigfloat_coefs(grid::SVector{P,Int}, ::Val{Q}) where {P,Q}
+    try
+        qfactor = factorial(Q)
+        return SVector{P}(ntuple(Val(P)) do i
+            c = zeros(MVector{P-Q,Int})
+            c[1] = 1
+            den = 1
+            for j in 1:P
+                i == j && continue
+                for k in (P-Q):-1:2
+                    c[k] = Base.checked_sub(c[k], Base.checked_mul(grid[j], c[k-1]))
+                end
+                den = Base.checked_mul(den, Base.checked_sub(grid[i], grid[j]))
+            end
+            _weight_bigfloat(Base.checked_mul(qfactor, c[end]), den)
+        end)
+    catch e
+        e isa OverflowError || rethrow()
+        weights = _exact_coefs(grid, P, Q)
+        return SVector{P}(map(r -> _weight_bigfloat(numerator(r), denominator(r)), weights))
+    end
+end
+
+# The precomputed Float64 weights are adequate for ordinary floating-point input.
+# Convert the exact weights at the current precision for BigFloat instead of widening
+# previously rounded weights.
+_evaluation_coefs(m::FiniteDifferenceMethod, x::T) where {T<:AbstractFloat} = T.(m.coefs)
+_evaluation_coefs(m::FiniteDifferenceMethod{P,Q}, ::BigFloat) where {P,Q} =
+    _bigfloat_coefs(m.grid, Val(Q))
+_evaluation_coefs_neighbourhood(m::FiniteDifferenceMethod, x::T) where {T<:AbstractFloat} =
+    map(coefs -> T.(coefs), m.coefs_neighbourhood)
+_evaluation_coefs_neighbourhood(m::FiniteDifferenceMethod{P,Q}, ::BigFloat) where {P,Q} =
+    map(grid -> _bigfloat_coefs(grid, Val(Q)), _neighbourhood_grids(m.grid))
+
+function _neighbourhood_grids(grid)
+    if all(grid .>= 0)
+        offsets = (-2, -1, 0)
+    elseif all(grid .<= 0)
+        offsets = (0, 1, 2)
+    else
+        offsets = (-1, 0, 1)
+    end
+    return map(offset -> grid .+ offset, offsets)
 end
 
 const _COEFFS_MULTS_CACHE = Dict{
@@ -295,25 +358,7 @@ function _coefs_mults(grid::SVector{P, Int}, q::Integer) where P
         # Compute coefficients for derivative estimate.
         coefs = _coefs(grid, P, q)
         # Compute coefficients for a neighbourhood estimate.
-        if all(grid .>= 0)
-            coefs_neighbourhood = (
-                _coefs(grid .- 2, P, q),
-                _coefs(grid .- 1, P, q),
-                _coefs(grid, P, q)
-            )
-        elseif all(grid .<= 0)
-            coefs_neighbourhood = (
-                _coefs(grid, P, q),
-                _coefs(grid .+ 1, P, q),
-                _coefs(grid .+ 2, P, q)
-            )
-        else
-            coefs_neighbourhood = (
-                _coefs(grid .- 1, P, q),
-                _coefs(grid, P, q),
-                _coefs(grid .+ 1, P, q)
-            )
-        end
+        coefs_neighbourhood = map(g -> _coefs(g, P, q), _neighbourhood_grids(grid))
         # Compute multipliers.
         ∇f_magnitude_mult = sum(abs.(coefs .* grid .^ P)) / factorial(big(P))
         f_error_mult = sum(abs.(coefs))
@@ -386,10 +431,11 @@ function _estimate_magnitudes(
     fs = _eval_function(m, f, x, step)
     fs = finite_or_zero(fs)
     # Estimate magnitude of `∇f` in a neighbourhood of `x`.
+    coefs_neighbourhood = _evaluation_coefs_neighbourhood(m, x)
     ∇fs = SVector{3}(
-        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[1]),
-        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[2]),
-        _compute_estimate(m, fs, x, step, m.coefs_neighbourhood[3])
+        _compute_estimate(m, fs, x, step, coefs_neighbourhood[1]),
+        _compute_estimate(m, fs, x, step, coefs_neighbourhood[2]),
+        _compute_estimate(m, fs, x, step, coefs_neighbourhood[3])
     )
     ∇fs = finite_or_zero(∇fs)
     ∇f_magnitude = maximum(maximum.(abs, ∇fs))
@@ -596,7 +642,7 @@ function extrapolate_fdm(
     (power == 1 && _is_symmetric(m)) && (power = 2)
     return extrapolate(
         step -> m(f, x, step),
-        float(initial_step);
+        x isa BigFloat ? BigFloat(initial_step) : float(initial_step);
         power=power,
         breaktol=breaktol,
         kw_args...

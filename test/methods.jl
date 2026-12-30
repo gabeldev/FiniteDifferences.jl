@@ -170,6 +170,21 @@ struct NotAFunction end # not <: Function on purpose, cf #224
         end
     end
 
+    @testset "BigFloat precision" begin
+        two = central_fdm(2, 1)
+        five = central_fdm(5, 1)
+        custom = FiniteDifferenceMethod([-10000000, -1234, -2, 1, 4, 7654321], 1)
+        for bits in (32, 128, 256, 128)
+            setprecision(BigFloat, bits) do
+                x = BigFloat(1)
+                @test abs(extrapolate_fdm(two, sin, x)[1] - cos(x)) < eps(x)^(3//4)
+                @test abs(five(identity, zero(x), one(x)) - one(x)) <= 4eps(x)
+                @test abs(five(sin, x) - cos(x)) < sqrt(eps(x))
+                @test abs(custom(identity, zero(x), one(x)) - one(x)) <= 16eps(x)
+            end
+        end
+    end
+
     @testset "do not require f::Function" begin
         x = 0.7
         for f in [forward_fdm, central_fdm, backward_fdm]
